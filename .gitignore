@@ -1,0 +1,36 @@
+.env
+.env.*
+!.env.example
+venv/
+.venv/
+node_modules/
+__pycache__/
+*.pyc
+.DS_Store
+# Secrets
+.env
+.env.*
+!.env.example
+
+# Dependencies and caches
+node_modules/
+venv/
+.venv/
+__pycache__/
+*.pyc
+
+# Build output
+frontend/dist/
+
+# Model checkpoints and weights
+*.pth
+*.pt
+*.ckpt
+*.h5
+*.keras
+*.onnx
+
+# Local data and generated outputs
+uploads/
+outputs/
+runs/

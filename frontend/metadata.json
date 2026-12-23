@@ -1,0 +1,6 @@
+{
+  "name": "AI-Powered Diabetic Retinopathy Screening",
+  "description": "AI-based retinal screening prototype with explainable visual evidence and quality assessment.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

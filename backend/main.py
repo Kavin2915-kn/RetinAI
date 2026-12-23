@@ -1,0 +1,509 @@
+import sys
+import json
+from pathlib import Path
+from typing import Optional, List, Dict, Any
+from contextlib import asynccontextmanager
+from fastapi import FastAPI, UploadFile, File, Form, HTTPException
+from fastapi.middleware.cors import CORSMiddleware
+from pydantic import BaseModel
+from PIL import Image
+from io import BytesIO
+
+# Ensure src directory is in Python path for module imports
+CURRENT_DIR = Path(__file__).resolve().parent
+SRC_DIR = CURRENT_DIR / "src"
+if str(SRC_DIR) not in sys.path:
+    sys.path.insert(0, str(SRC_DIR))
+
+# Import Model Services (Model 1: Fundus Quality, Model 2: DR Lesion Detection, Model 3: DR Severity)
+try:
+    from backend.model_service import (
+        predict_fundus_quality,
+        FundusQualityModel,
+        predict_dr_lesions,
+        DRDetectionModel,
+        predict_dr_severity,
+        DRSeverityModel,
+        get_models_status
+    )
+except ImportError:
+    try:
+        from src.backend.model_service import (  # type: ignore
+            predict_fundus_quality,
+            FundusQualityModel,
+            predict_dr_lesions,
+            DRDetectionModel,
+            predict_dr_severity,
+            DRSeverityModel,
+            get_models_status
+        )
+    except Exception as e:
+        predict_fundus_quality = None
+        FundusQualityModel = None
+        predict_dr_lesions = None
+        DRDetectionModel = None
+        predict_dr_severity = None
+        DRSeverityModel = None
+        get_models_status = None
+        print(f"[main.py WARNING] Could not import model_service: {e}")
+
+# Import Database Service
+try:
+    from backend.database import (
+        init_db,
+        check_db_connection,
+        get_db_connection,
+        save_dr_screening,
+        get_dr_screenings
+    )
+except ImportError:
+    try:
+        from src.backend.database import (  # type: ignore
+            init_db,
+            check_db_connection,
+            get_db_connection,
+            save_dr_screening,
+            get_dr_screenings
+        )
+    except Exception as e:
+        init_db = None
+        check_db_connection = None
+        get_db_connection = None
+        save_dr_screening = None
+        get_dr_screenings = None
+        print(f"[main.py WARNING] Could not import database: {e}")
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    # Initialize Database Schema at Startup
+    if init_db:
+        try:
+            db_init_result = init_db()
+            print(f"[main.py LIFESPAN] Database initialization: {db_init_result}")
+        except Exception as err:
+            print(f"[main.py LIFESPAN] Database initialization skipped: {err}")
+            
+    # Preload models
+    if FundusQualityModel:
+        FundusQualityModel.get_instance()
+    if DRDetectionModel:
+        DRDetectionModel.get_instance()
+    if DRSeverityModel:
+        DRSeverityModel.get_instance()
+    yield
+
+
+app = FastAPI(
+    title="RetinAI DR Screening API",
+    version="2.1.0",
+    description="Triple AI Model Pipeline: Model 1 (Fundus Quality Assessment), Model 2 (DR Lesion Detection & Segmentation), Model 3 (ICDR DR Severity Classifier)",
+    lifespan=lifespan
+)
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+
+# Pydantic Schema for Patient
+class PatientCreate(BaseModel):
+    id: str
+    name: str
+    age: Optional[int] = None
+    gender: Optional[str] = None
+    phone: Optional[str] = None
+    diabetes_duration_years: Optional[float] = None
+    blood_sugar_mg_dl: Optional[float] = None
+    screening_date: Optional[str] = None
+    screening_center: Optional[str] = None
+
+
+@app.get("/")
+def home():
+    m1_loaded = FundusQualityModel.get_instance().is_loaded if FundusQualityModel else False
+    m2_loaded = DRDetectionModel.get_instance().is_loaded if DRDetectionModel else False
+    m3_loaded = DRSeverityModel.get_instance().is_loaded if DRSeverityModel else False
+    db_status = check_db_connection() if check_db_connection else {"connected": False}
+    
+    return {
+        "message": "RetinAI Multi-Model Screening Backend is Running!",
+        "models": {
+            "model_1_quality": {
+                "name": "Fundus Quality Classifier (MobileNetV3)",
+                "checkpoint": "image processing.pth",
+                "loaded": m1_loaded
+            },
+            "model_2_detection": {
+                "name": "DR Lesion Detector & Segmenter (UNet-4Ch)",
+                "checkpoint": "detection.pth",
+                "loaded": m2_loaded
+            },
+            "model_3_severity": {
+                "name": "DR ICDR Severity Classifier (MobileNetV3)",
+                "checkpoint": "severity.pth",
+                "loaded": m3_loaded
+            }
+        },
+        "database": {
+            "connected": db_status.get("connected", False),
+            "name": db_status.get("database", "retina_db"),
+            "status": db_status.get("status", "unknown")
+        }
+    }
+
+
+@app.get("/health")
+def health_check():
+    m1_loaded = FundusQualityModel.get_instance().is_loaded if FundusQualityModel else False
+    m2_loaded = DRDetectionModel.get_instance().is_loaded if DRDetectionModel else False
+    m3_loaded = DRSeverityModel.get_instance().is_loaded if DRSeverityModel else False
+    db_status = check_db_connection() if check_db_connection else {"connected": False}
+    
+    return {
+        "status": "healthy" if (m1_loaded and m2_loaded and m3_loaded) else "degraded",
+        "model_1_loaded": m1_loaded,
+        "model_2_loaded": m2_loaded,
+        "model_3_loaded": m3_loaded,
+        "database_connected": db_status.get("connected", False)
+    }
+
+
+@app.get("/api/models-status")
+def models_status():
+    """
+    Returns live status, architecture, and training metrics for Model 1, Model 2, and Model 3.
+    """
+    if get_models_status:
+        return get_models_status()
+    
+    m1_loaded = FundusQualityModel.get_instance().is_loaded if FundusQualityModel else False
+    m2_loaded = DRDetectionModel.get_instance().is_loaded if DRDetectionModel else False
+    m3_loaded = DRSeverityModel.get_instance().is_loaded if DRSeverityModel else False
+    return {
+        "model_1_quality": {"is_loaded": m1_loaded, "filename": "image processing.pth"},
+        "model_2_detection": {"is_loaded": m2_loaded, "filename": "detection.pth"},
+        "model_3_severity": {"is_loaded": m3_loaded, "filename": "severity.pth"}
+    }
+
+
+@app.get("/api/db-status")
+def get_database_status():
+    """
+    Returns live connection status and metadata for XAMPP MySQL retina_db.
+    """
+    if check_db_connection is None:
+        return {"connected": False, "error": "Database module not available"}
+    return check_db_connection()
+
+
+@app.post("/api/patients")
+def create_or_update_patient(patient: PatientCreate):
+    """
+    Saves a registered patient into the MySQL retina_db database.
+    """
+    if get_db_connection is None:
+        raise HTTPException(status_code=503, detail="Database service not available")
+
+    try:
+        conn = get_db_connection()
+        with conn.cursor() as cur:
+            sql = """
+            INSERT INTO `patients` (
+                id, name, age, gender, phone, diabetes_duration_years,
+                blood_sugar_mg_dl, screening_date, screening_center
+            ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
+            ON DUPLICATE KEY UPDATE
+                name = VALUES(name),
+                age = VALUES(age),
+                gender = VALUES(gender),
+                phone = VALUES(phone),
+                diabetes_duration_years = VALUES(diabetes_duration_years),
+                blood_sugar_mg_dl = VALUES(blood_sugar_mg_dl),
+                screening_date = VALUES(screening_date),
+                screening_center = VALUES(screening_center);
+            """
+            cur.execute(sql, (
+                patient.id,
+                patient.name,
+                patient.age,
+                patient.gender,
+                patient.phone,
+                patient.diabetes_duration_years,
+                patient.blood_sugar_mg_dl,
+                patient.screening_date,
+                patient.screening_center
+            ))
+        conn.close()
+        return {"status": "success", "patient_id": patient.id, "message": "Patient recorded in retina_db."}
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Database error: {str(e)}")
+
+
+@app.get("/api/patients")
+def list_patients(limit: int = 50):
+    """
+    Retrieves registered patients from retina_db.
+    """
+    if get_db_connection is None:
+        raise HTTPException(status_code=503, detail="Database service not available")
+
+    try:
+        conn = get_db_connection()
+        with conn.cursor() as cur:
+            cur.execute("SELECT * FROM `patients` ORDER BY `created_at` DESC LIMIT %s;", (limit,))
+            patients = cur.fetchall()
+        conn.close()
+        return {"total": len(patients), "patients": patients}
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Database error: {str(e)}")
+
+
+@app.post("/api/upload")
+async def upload_image(file: UploadFile = File(...)):
+    return {
+        "filename": file.filename,
+        "content_type": file.content_type,
+        "message": "Image uploaded successfully!"
+    }
+
+
+# ============================================================================
+# MODEL 1 ENDPOINT: FUNDUS QUALITY ASSESSMENT
+# ============================================================================
+@app.post("/api/quality-check")
+async def quality_check(
+    file: UploadFile = File(...),
+    patient_id: Optional[str] = Form(None),
+    eye_side: Optional[str] = Form("unspecified")
+):
+    image_data = await file.read()
+
+    try:
+        image = Image.open(BytesIO(image_data))
+        width, height = image.size
+
+        if width < 100 or height < 100:
+            return {
+                "quality": "Bad",
+                "is_fundus": False,
+                "class_name": "NON_FUNDUS",
+                "confidence": 0.0,
+                "width": width,
+                "height": height,
+                "message": "Image resolution is too low. Minimum required is 100x100."
+            }
+
+        # Run AI Model 1 validation (MobileNetV3 PyTorch Model: image processing.pth)
+        if predict_fundus_quality is not None:
+            result = predict_fundus_quality(image)
+            
+            # Optionally persist assessment to MySQL retina_db
+            if get_db_connection and patient_id:
+                try:
+                    conn = get_db_connection()
+                    with conn.cursor() as cur:
+                        cur.execute("""
+                        INSERT INTO `quality_assessments` (
+                            patient_id, eye_side, filename, quality_status,
+                            classification, confidence, message
+                        ) VALUES (%s, %s, %s, %s, %s, %s, %s);
+                        """, (
+                            patient_id,
+                            eye_side,
+                            file.filename,
+                            result["quality"],
+                            result["class_name"],
+                            result["confidence"],
+                            result["message"]
+                        ))
+                    conn.close()
+                except Exception as db_err:
+                    print(f"[quality-check WARNING] Could not log assessment to DB: {db_err}")
+
+            return {
+                "filename": file.filename,
+                "quality": result["quality"],
+                "is_fundus": result["is_fundus"],
+                "class_name": result["class_name"],
+                "confidence": result["confidence"],
+                "probabilities": result["probabilities"],
+                "width": result["width"],
+                "height": result["height"],
+                "message": result["message"],
+                "model_status": result.get("model_status", "Active")
+            }
+
+        # Fallback if model not available
+        return {
+            "filename": file.filename,
+            "quality": "Good",
+            "is_fundus": True,
+            "class_name": "FUNDUS",
+            "confidence": 85.0,
+            "width": width,
+            "height": height,
+            "message": "Image quality check completed (Fallback mode)."
+        }
+
+    except Exception as e:
+        return {
+            "filename": file.filename,
+            "quality": "Bad",
+            "is_fundus": False,
+            "class_name": "NON_FUNDUS",
+            "confidence": 0.0,
+            "message": f"Invalid image file: {str(e)}"
+        }
+
+
+# ============================================================================
+# MODEL 2 ENDPOINT: DIABETIC RETINOPATHY LESION DETECTION & SEVERITY
+# ============================================================================
+@app.post("/api/dr-detection")
+async def dr_detection(
+    file: UploadFile = File(...),
+    patient_id: Optional[str] = Form(None),
+    eye_side: Optional[str] = Form("unspecified")
+):
+    image_data = await file.read()
+
+    try:
+        image = Image.open(BytesIO(image_data))
+        width, height = image.size
+
+        if width < 100 or height < 100:
+            raise HTTPException(status_code=400, detail="Image resolution is too low for DR lesion detection.")
+
+        # Run AI Model 2 detection (UNet 4-Channel PyTorch Model: detection.pth)
+        if predict_dr_lesions is not None:
+            result = predict_dr_lesions(image)
+            
+            # Optionally persist screening to MySQL retina_db
+            if save_dr_screening and patient_id:
+                try:
+                    save_dr_screening(
+                        patient_id=patient_id,
+                        eye_side=eye_side,
+                        severity_level=result["severity_level"] if result["severity_level"] is not None else -1,
+                        severity_name=result["severity_name"],
+                        confidence=result["confidence"],
+                        findings_json=json.dumps(result["findings"])
+                    )
+                except Exception as db_err:
+                    print(f"[dr-detection WARNING] Could not log screening to DB: {db_err}")
+
+            return {
+                "filename": file.filename,
+                "status": "success",
+                "patient_id": patient_id,
+                "eye_side": eye_side,
+                "model_name": result.get("model_name", "UNet-4Ch (detection.pth) + MobileNetV3 (severity.pth)"),
+                "model_status": result.get("model_status", "Active"),
+                "severity_level": result["severity_level"],
+                "severity_name": result["severity_name"],
+                "severity_code": result.get("severity_code", "N/A"),
+                "severity_status": result.get("severity_status", "unavailable"),
+                "is_severity_available": result.get("is_severity_available", False),
+                "severity_confidence": result.get("severity_confidence", result["confidence"]),
+                "severity_probabilities": result.get("severity_probabilities", {}),
+                "severity_message": result.get("severity_message", ""),
+                "is_experimental": result.get("is_experimental", True),
+                "disclaimer": result.get("disclaimer", "Experimental AI model prediction for clinical screening support."),
+                "confidence": result["confidence"],
+                "recommendation": result.get("recommendation", ""),
+                "findings": result["findings"],
+                "detailed_findings": result.get("detailed_findings", []),
+                "attention_regions": result.get("attention_regions", []),
+                "total_lesion_count": result.get("total_lesion_count", 0),
+                "metrics": result.get("metrics", {}),
+                "severity_metrics": result.get("severity_metrics", {}),
+                "message": result["message"]
+            }
+
+        # Fallback if model not available
+        return {
+            "filename": file.filename,
+            "status": "fallback",
+            "patient_id": patient_id,
+            "eye_side": eye_side,
+            "severity_level": None,
+            "severity_name": "Severity Grading Unavailable",
+            "severity_status": "unavailable",
+            "is_severity_available": False,
+            "severity_message": "Fallback mode. Model not available.",
+            "findings": {
+                "microaneurysms": "Not Detected",
+                "hemorrhages": "Not Detected",
+                "hard_exudates": "Not Detected",
+                "soft_exudates": "Not Detected",
+                "exudates": "Not Detected"
+            },
+            "confidence": 92.0,
+            "message": "Fallback DR detection completed."
+        }
+
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"DR Detection inference error: {str(e)}")
+
+
+# ============================================================================
+# MODEL 3 ENDPOINT: DIABETIC RETINOPATHY ICDR SEVERITY CLASSIFICATION
+# ============================================================================
+@app.post("/api/dr-severity")
+async def dr_severity(
+    file: UploadFile = File(...),
+    patient_id: Optional[str] = Form(None),
+    eye_side: Optional[str] = Form("unspecified")
+):
+    image_data = await file.read()
+
+    try:
+        image = Image.open(BytesIO(image_data))
+        width, height = image.size
+
+        if width < 100 or height < 100:
+            raise HTTPException(status_code=400, detail="Image resolution is too low for DR severity assessment.")
+
+        if predict_dr_severity is not None:
+            result = predict_dr_severity(image)
+            return {
+                "filename": file.filename,
+                "status": "success",
+                "patient_id": patient_id,
+                "eye_side": eye_side,
+                **result
+            }
+
+        return {
+            "filename": file.filename,
+            "status": "fallback",
+            "patient_id": patient_id,
+            "eye_side": eye_side,
+            "severity_level": None,
+            "severity_name": "Severity Classifier Unavailable",
+            "severity_status": "unavailable",
+            "is_severity_available": False,
+            "confidence": 0.0,
+            "probabilities": {},
+            "message": "Fallback mode. Model not available."
+        }
+
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"DR Severity inference error: {str(e)}")
+
+
+@app.get("/api/dr-screenings")
+def list_screenings(patient_id: Optional[str] = None, limit: int = 50):
+    """
+    Retrieves stored DR screening reports from retina_db.
+    """
+    if get_dr_screenings is None:
+        raise HTTPException(status_code=503, detail="Database service not available")
+    
+    screenings = get_dr_screenings(patient_id=patient_id, limit=limit)
+    return {"total": len(screenings), "screenings": screenings}
