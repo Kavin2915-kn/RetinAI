@@ -96,7 +96,7 @@ export interface ModelsRuntimeStatus {
 }
 
 export class ScreeningService {
-  private static readonly API_BASE_URL = 'http://127.0.0.1:8001/api';
+  private static readonly API_BASE_URL = 'https://retinai-backend-78qy.onrender.com/api';
 
   /**
    * Helper method to convert an image data URL, blob URL, or base64 into a File for FormData upload.
@@ -407,10 +407,10 @@ export class ScreeningService {
         // It also exists as named-key dict in rawData.probabilities (legacy fallback).
         const levelProbabilities: Record<number, number> | undefined =
           rawData.severity_probabilities && typeof rawData.severity_probabilities === 'object' &&
-          Object.keys(rawData.severity_probabilities).some((k) => !isNaN(Number(k)))
+            Object.keys(rawData.severity_probabilities).some((k) => !isNaN(Number(k)))
             ? Object.fromEntries(
-                Object.entries(rawData.severity_probabilities).map(([k, v]) => [Number(k), v as number])
-              )
+              Object.entries(rawData.severity_probabilities).map(([k, v]) => [Number(k), v as number])
+            )
             : undefined;
 
         return {
@@ -485,7 +485,7 @@ export class ScreeningService {
    */
   static getExplainabilityData(eye: EyeSide, rawBackendData?: { left: any; right: any }): ExplainabilityData {
     const eyeRaw = rawBackendData?.[eye];
-    
+
     // If Model 2 returned genuine detected attention regions, use them!
     if (eyeRaw?.attention_regions && Array.isArray(eyeRaw.attention_regions) && eyeRaw.attention_regions.length > 0) {
       return {
