@@ -34,3 +34,6 @@ frontend/dist/
 uploads/
 outputs/
 runs/
+
+# Allow backend model weights
+!backend/models/*.pth

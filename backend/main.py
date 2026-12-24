@@ -112,7 +112,7 @@ app.add_middleware(
 
 # Pydantic Schema for Patient
 class PatientCreate(BaseModel):
-    id: str
+    id: int
     name: str
     age: Optional[int] = None
     gender: Optional[str] = None

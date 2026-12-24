@@ -96,8 +96,10 @@ export interface ModelsRuntimeStatus {
 }
 
 export class ScreeningService {
-  private static readonly API_BASE_URL = 'https://retinai-backend-78qy.onrender.com/api';
-
+  private static readonly API_BASE_URL =
+    import.meta.env.DEV
+      ? 'http://127.0.0.1:8001/api'
+      : 'https://retinai-backend-78qy.onrender.com/api';
   /**
    * Helper method to convert an image data URL, blob URL, or base64 into a File for FormData upload.
    * If the image is SVG (e.g. sample fundus), it draws it to an HTML canvas to convert to JPEG for PIL.

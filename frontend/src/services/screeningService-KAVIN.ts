@@ -112,6 +112,8 @@ export class ScreeningService {
         const file = await this.imageToFile(imageSrc, eyeSide);
         const formData = new FormData();
         formData.append('file', file);
+        formData.append('patient_id', patientId);
+        formData.append('eye_side', eyeSide);
 
         const response = await fetch(`${this.API_BASE_URL}/quality-check`, {
           method: 'POST',
