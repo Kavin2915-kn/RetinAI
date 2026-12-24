@@ -77,7 +77,12 @@ export const DR_SEVERITY_LEVELS: Record<DRSeverityLevel, DRSeverityInfo> = {
  * - POST /api/explainability
  */
 export class ScreeningService {
-  private static readonly API_BASE_URL = 'http://127.0.0.1:8001/api';
+
+  private static readonly API_BASE_URL =
+    import.meta.env.DEV
+      ? 'http://127.0.0.1:8001/api'
+      : 'https://retinai-backend-78qy.onrender.com/api';
+
 
   /**
    * Helper method to convert an image data URL, blob URL, or base64 into a File for FormData upload
