@@ -370,12 +370,7 @@ export const DRDetectionPage: React.FC = () => {
             id="btn-continue-to-severity"
             type="button"
             onClick={() => setStep('severity')}
-            disabled={!isDetectionCompleted || isDetecting}
-            className={`w-full sm:w-auto px-7 py-3 rounded-xl font-bold text-xs sm:text-sm flex items-center justify-center gap-2 transition-all cursor-pointer ${
-              isDetectionCompleted && !isDetecting
-                ? 'bg-red-600 hover:bg-red-700 text-white shadow-md shadow-red-600/20'
-                : 'bg-slate-100 text-slate-400 border border-slate-200 cursor-not-allowed'
-            }`}
+            className="w-full sm:w-auto px-7 py-3 rounded-xl font-bold text-xs sm:text-sm flex items-center justify-center gap-2 transition-all cursor-pointer bg-red-600 hover:bg-red-700 text-white shadow-md shadow-red-600/20"
           >
             <span>CONTINUE TO SEVERITY ASSESSMENT</span>
             <ArrowRight className="w-4 h-4" />

@@ -331,7 +331,7 @@ export const ScreeningProvider: React.FC<{ children: React.ReactNode }> = ({ chi
 
     // DR detection ran
     const isDetectionDone = Boolean(detectionResult.left && detectionResult.right);
-    if (step === 'severity') return isPatientValid && isQualityPassed && isDetectionDone;
+    if (step === 'severity') return isPatientValid && isQualityPassed;
     if (step === 'explainability') return isPatientValid && isQualityPassed && isDetectionDone;
     if (step === 'summary' || step === 'report') {
       return isPatientValid && isQualityPassed && isDetectionDone && Boolean(severityResult.left);
