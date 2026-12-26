@@ -15,9 +15,27 @@ DB_NAME = os.getenv("DB_NAME", "retinai_db")
 DB_CONNECT_TIMEOUT = int(os.getenv("DB_CONNECT_TIMEOUT", "3"))
 DB_READ_TIMEOUT = int(os.getenv("DB_READ_TIMEOUT", "5"))
 
+# Explicit opt-in/out via DB_ENABLED. When running on Render without an explicit
+# DB_HOST, automatically disable MySQL so inference and health checks never block
+# waiting on a non-existent localhost:3306 server. Local dev keeps XAMPP default.
+_db_enabled_env = os.getenv("DB_ENABLED")
+if _db_enabled_env is not None:
+    DB_ENABLED = _db_enabled_env.strip().lower() in ("1", "true", "yes", "on")
+elif os.getenv("RENDER") and not os.getenv("DB_HOST"):
+    DB_ENABLED = False
+else:
+    DB_ENABLED = True
+
+
+def is_db_enabled() -> bool:
+    """Returns True when MySQL persistence is enabled for this runtime."""
+    return DB_ENABLED
+
 
 def get_db_connection(database: Optional[str] = DB_NAME) -> pymysql.Connection:
     """Creates a connection to the MySQL server."""
+    if not DB_ENABLED:
+        raise RuntimeError("MySQL database is disabled for this deployment.")
     return pymysql.connect(
         host=DB_HOST,
         port=DB_PORT,
@@ -37,6 +55,8 @@ def init_db() -> Dict[str, Any]:
     """
     Initializes the retina_db database and core tables if they do not already exist.
     """
+    if not DB_ENABLED:
+        return {"status": "disabled", "message": "MySQL persistence is disabled (optional in this deployment)."}
     try:
         # First ensure database exists
         server_conn = get_db_connection(database=None)
@@ -107,6 +127,14 @@ def check_db_connection() -> Dict[str, Any]:
     """
     Checks connection health to the MySQL database and returns server information and tables.
     """
+    if not DB_ENABLED:
+        return {
+            "connected": False,
+            "enabled": False,
+            "database": DB_NAME,
+            "status": "disabled",
+            "message": "MySQL persistence is optional and disabled in this environment."
+        }
     try:
         conn = get_db_connection(database=DB_NAME)
         with conn.cursor() as cur:
@@ -154,6 +182,8 @@ def save_dr_screening(
     findings_json: Optional[str] = None
 ) -> Dict[str, Any]:
     """Saves a DR screening result to retina_db."""
+    if not DB_ENABLED:
+        return {"status": "skipped", "message": "MySQL persistence disabled."}
     try:
         conn = get_db_connection(database=DB_NAME)
         with conn.cursor() as cur:
@@ -177,6 +207,8 @@ def save_dr_screening(
 
 def get_dr_screenings(patient_id: Optional[str] = None, limit: int = 50) -> list:
     """Retrieves DR screening records from retina_db."""
+    if not DB_ENABLED:
+        return []
     try:
         conn = get_db_connection(database=DB_NAME)
         with conn.cursor() as cur:

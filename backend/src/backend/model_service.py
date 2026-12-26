@@ -133,6 +133,9 @@ class FundusQualityModel:
             
             state_dict = checkpoint["model_state_dict"] if "model_state_dict" in checkpoint else checkpoint
             model.load_state_dict(state_dict)
+            # Release full checkpoint immediately (Model 1 includes a large optimizer_state_dict).
+            del checkpoint, state_dict
+            gc.collect()
             model.to(self.device)
             model.eval()
             
@@ -368,16 +371,18 @@ class DRDetectionModel:
             model = UNet(n_channels=3, n_classes=4)
             state_dict = checkpoint["model_state_dict"] if "model_state_dict" in checkpoint else checkpoint
             model.load_state_dict(state_dict)
-            model.to(self.device)
-            model.eval()
-
-            self.model = model
-            self.is_loaded = True
             self.checkpoint_info = {
                 "epoch": checkpoint.get("epoch", 10),
                 "best_mean_dice": checkpoint.get("best_mean_dice", 0.1786),
                 "metrics": checkpoint.get("metrics", {}),
             }
+            del checkpoint, state_dict
+            gc.collect()
+            model.to(self.device)
+            model.eval()
+
+            self.model = model
+            self.is_loaded = True
             print(f"[DRDetectionModel] Model 2 successfully loaded! (Trained Epoch {self.checkpoint_info.get('epoch')}, Dice: {self.checkpoint_info.get('best_mean_dice')})")
         except Exception as e:
             self.load_error = str(e)
@@ -413,7 +418,6 @@ class DRDetectionModel:
             )
 
         with INFERENCE_LOCK:
-            gc.collect()
             tensor = preprocess_for_v2_detection(image).unsqueeze(0).to(self.device)
             with torch.inference_mode():
                 logits = self.model(tensor)
@@ -425,7 +429,6 @@ class DRDetectionModel:
             del logits, tensor, tensor_cpu, lum_map
         probs_cpu = probs.cpu()
         del probs
-        gc.collect()
         
         findings_dict: Dict[str, str] = {}
         detailed_findings: List[Dict[str, Any]] = []
@@ -524,6 +527,10 @@ class DRDetectionModel:
                 "peak_probability": round(max_prob, 4),
                 "attention_regions": ch_attention_regions
             })
+
+        # Release large 512x512 segmentation tensors before running Model 3
+        del probs_cpu, retina_fg
+        gc.collect()
 
         # Model 3: Dedicated ICDR Severity Classifier (MobileNetV3-Small: severity.pth)
         sev_result = DRSeverityModel.get_instance().predict(image)
@@ -673,11 +680,6 @@ class DRSeverityModel:
 
             state_dict = checkpoint["model_state_dict"] if "model_state_dict" in checkpoint else checkpoint
             model.load_state_dict(state_dict)
-            model.to(self.device)
-            model.eval()
-
-            self.model = model
-            self.is_loaded = True
             self.checkpoint_info = {
                 "epoch": checkpoint.get("epoch", 11),
                 "val_accuracy": checkpoint.get("val_accuracy", 0.575),
@@ -686,6 +688,13 @@ class DRSeverityModel:
                 "test_qwk": checkpoint.get("test_qwk", 0.6825),
                 "dataset": checkpoint.get("dataset", "IDRiD Disease Grading"),
             }
+            del checkpoint, state_dict
+            gc.collect()
+            model.to(self.device)
+            model.eval()
+
+            self.model = model
+            self.is_loaded = True
             print(f"[DRSeverityModel] Model 3 successfully loaded! (Val QWK: {self.checkpoint_info.get('val_qwk')}, Test QWK: {self.checkpoint_info.get('test_qwk')})")
         except Exception as e:
             self.load_error = str(e)
@@ -725,7 +734,6 @@ class DRSeverityModel:
             }
 
         with INFERENCE_LOCK:
-            gc.collect()
             tensor = preprocess_imagenet_224(image).unsqueeze(0).to(self.device)
             with torch.inference_mode():
                 outputs = self.model(tensor)
@@ -734,7 +742,6 @@ class DRSeverityModel:
             del outputs
         probs_cpu = probs.cpu()
         del probs, tensor
-        gc.collect()
         probs = probs_cpu
 
         conf = float(probs[pred_level].item() * 100)

@@ -24,6 +24,8 @@ for _thread_env in (
 
 import sys
 import json
+import time
+import logging
 from pathlib import Path
 from typing import Optional, List, Dict, Any
 from contextlib import asynccontextmanager
@@ -33,6 +35,29 @@ from starlette.concurrency import run_in_threadpool
 from pydantic import BaseModel
 from PIL import Image
 from io import BytesIO
+
+# Structured stdout logging so tracebacks and timing are visible in Render logs
+logging.basicConfig(
+    level=os.environ.get("LOG_LEVEL", "INFO").upper(),
+    format="%(asctime)s %(levelname)s [%(name)s] %(message)s",
+    stream=sys.stdout,
+)
+logger = logging.getLogger("retinai.api")
+
+
+def _get_rss_mb() -> Optional[float]:
+    """Best-effort current process RSS in MB (Linux /proc/self/status)."""
+    status_path = Path("/proc/self/status")
+    if status_path.exists():
+        try:
+            for line in status_path.read_text().splitlines():
+                if line.startswith("VmRSS:"):
+                    parts = line.split()
+                    if len(parts) >= 2:
+                        return round(int(parts[1]) / 1024.0, 1)
+        except Exception:
+            pass
+    return None
 
 # Ensure src directory is in Python path for module imports
 CURRENT_DIR = Path(__file__).resolve().parent
@@ -110,9 +135,9 @@ async def lifespan(app: FastAPI):
     if init_db:
         try:
             db_init_result = init_db()
-            print(f"[main.py LIFESPAN] Database initialization: {db_init_result}")
+            logger.info("Database initialization: %s", db_init_result)
         except Exception as err:
-            print(f"[main.py LIFESPAN] Database initialization skipped: {err}")
+            logger.warning("Database initialization skipped: %s", err)
             
     # Preload models
     if FundusQualityModel:
@@ -376,37 +401,57 @@ async def quality_check(
     if predict_fundus_quality is None:
         raise HTTPException(status_code=503, detail="Fundus quality model is not available on the server.")
 
+    t0 = time.perf_counter()
     try:
+        # Release raw upload bytes once PIL has decoded the image into memory.
+        image = image.convert("RGB")
+        del image_data
         # Inference runs in the thread pool so the event loop (and the other
         # endpoints) stay responsive while the model works.
         result = await run_in_threadpool(predict_fundus_quality, image)
+        logger.info(
+            "quality-check ok file=%s eye=%s size=%dx%d quality=%s conf=%s elapsed_ms=%.1f rss_mb=%s",
+            file.filename, eye_side, width, height, result.get("quality"),
+            result.get("confidence"), (time.perf_counter() - t0) * 1000, _get_rss_mb(),
+        )
     except HTTPException:
         raise
     except Exception as e:
+        logger.exception("quality-check failed file=%s eye=%s size=%dx%d", file.filename, eye_side, width, height)
         raise HTTPException(status_code=500, detail=f"Quality assessment error: {str(e)}")
-
-    # Optionally persist assessment to MySQL retina_db
-    if get_db_connection and patient_id:
+    finally:
         try:
+            image.close()
+        except Exception:
+            pass
+
+    # Optionally persist assessment to MySQL retina_db (off event loop, non-blocking)
+    if get_db_connection and patient_id:
+        def _log_quality():
             conn = get_db_connection()
-            with conn.cursor() as cur:
-                cur.execute("""
-                INSERT INTO `quality_assessments` (
-                    patient_id, eye_side, filename, quality_status,
-                    classification, confidence, message
-                ) VALUES (%s, %s, %s, %s, %s, %s, %s);
-                """, (
-                    patient_id,
-                    eye_side,
-                    file.filename,
-                    result["quality"],
-                    result["class_name"],
-                    result["confidence"],
-                    result["message"]
-                ))
-            conn.close()
+            try:
+                with conn.cursor() as cur:
+                    cur.execute("""
+                    INSERT INTO `quality_assessments` (
+                        patient_id, eye_side, filename, quality_status,
+                        classification, confidence, message
+                    ) VALUES (%s, %s, %s, %s, %s, %s, %s);
+                    """, (
+                        patient_id,
+                        eye_side,
+                        file.filename,
+                        result["quality"],
+                        result["class_name"],
+                        result["confidence"],
+                        result["message"]
+                    ))
+            finally:
+                conn.close()
+
+        try:
+            await run_in_threadpool(_log_quality)
         except Exception as db_err:
-            print(f"[quality-check WARNING] Could not log assessment to DB: {db_err}")
+            logger.warning("quality-check DB log skipped: %s", db_err)
 
     return {
         "filename": file.filename,
@@ -446,30 +491,57 @@ async def dr_detection(
     if predict_dr_lesions is None:
         raise HTTPException(status_code=503, detail="DR detection model is not available on the server.")
 
+    t0 = time.perf_counter()
+    upload_bytes = len(image_data)
+    logger.info(
+        "dr-detection start file=%s eye=%s bytes=%d size=%dx%d rss_mb=%s",
+        file.filename, eye_side, upload_bytes, width, height, _get_rss_mb(),
+    )
     try:
+        # Release raw upload bytes once PIL has decoded the image into memory
+        # so compressed bytes + decoded bitmap don't coexist during UNet 512x512.
+        image = image.convert("RGB")
+        del image_data
         # Inference runs in the thread pool so the event loop (and health
         # probes) stay responsive while the model works.
         result = await run_in_threadpool(predict_dr_lesions, image)
+        logger.info(
+            "dr-detection ok file=%s eye=%s severity=%s (%s) elapsed_ms=%.1f rss_mb=%s",
+            file.filename, eye_side, result.get("severity_level"),
+            result.get("severity_name"), (time.perf_counter() - t0) * 1000, _get_rss_mb(),
+        )
     except ModelUnavailableError as e:
+        logger.error("dr-detection model unavailable file=%s eye=%s: %s", file.filename, eye_side, e)
         raise HTTPException(status_code=503, detail=str(e))
     except HTTPException:
         raise
     except Exception as e:
+        logger.exception(
+            "dr-detection failed file=%s eye=%s bytes=%d size=%dx%d elapsed_ms=%.1f rss_mb=%s",
+            file.filename, eye_side, upload_bytes, width, height,
+            (time.perf_counter() - t0) * 1000, _get_rss_mb(),
+        )
         raise HTTPException(status_code=500, detail=f"DR Detection inference error: {str(e)}")
+    finally:
+        try:
+            image.close()
+        except Exception:
+            pass
 
-    # Optionally persist screening to MySQL retina_db
+    # Optionally persist screening to MySQL retina_db (off event loop, non-blocking)
     if save_dr_screening and patient_id:
         try:
-            save_dr_screening(
+            await run_in_threadpool(
+                save_dr_screening,
                 patient_id=patient_id,
                 eye_side=eye_side,
                 severity_level=result["severity_level"] if result["severity_level"] is not None else -1,
                 severity_name=result["severity_name"],
                 confidence=result["confidence"],
-                findings_json=json.dumps(result["findings"])
+                findings_json=json.dumps(result["findings"]),
             )
         except Exception as db_err:
-            print(f"[dr-detection WARNING] Could not log screening to DB: {db_err}")
+            logger.warning("dr-detection DB log skipped: %s", db_err)
 
     return {
         "filename": file.filename,
@@ -523,12 +595,26 @@ async def dr_severity(
     if predict_dr_severity is None:
         raise HTTPException(status_code=503, detail="DR severity model is not available on the server.")
 
+    t0 = time.perf_counter()
     try:
+        image = image.convert("RGB")
+        del image_data
         result = await run_in_threadpool(predict_dr_severity, image)
+        logger.info(
+            "dr-severity ok file=%s eye=%s severity=%s elapsed_ms=%.1f rss_mb=%s",
+            file.filename, eye_side, result.get("severity_level"),
+            (time.perf_counter() - t0) * 1000, _get_rss_mb(),
+        )
     except HTTPException:
         raise
     except Exception as e:
+        logger.exception("dr-severity failed file=%s eye=%s size=%dx%d", file.filename, eye_side, width, height)
         raise HTTPException(status_code=500, detail=f"DR Severity inference error: {str(e)}")
+    finally:
+        try:
+            image.close()
+        except Exception:
+            pass
 
     return {
         "filename": file.filename,
