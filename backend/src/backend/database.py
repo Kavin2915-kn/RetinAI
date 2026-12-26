@@ -9,6 +9,12 @@ DB_USER = os.getenv("DB_USER", "root")
 DB_PASSWORD = os.getenv("DB_PASSWORD", "")
 DB_NAME = os.getenv("DB_NAME", "retinai_db")
 
+# MySQL is optional in this deployment (no database on Render). Timeouts keep
+# every probe bounded so a missing/unreachable server can never stall the API,
+# /health or the startup path.
+DB_CONNECT_TIMEOUT = int(os.getenv("DB_CONNECT_TIMEOUT", "3"))
+DB_READ_TIMEOUT = int(os.getenv("DB_READ_TIMEOUT", "5"))
+
 
 def get_db_connection(database: Optional[str] = DB_NAME) -> pymysql.Connection:
     """Creates a connection to the MySQL server."""
@@ -20,7 +26,10 @@ def get_db_connection(database: Optional[str] = DB_NAME) -> pymysql.Connection:
         database=database,
         charset="utf8mb4",
         cursorclass=DictCursor,
-        autocommit=True
+        autocommit=True,
+        connect_timeout=DB_CONNECT_TIMEOUT,
+        read_timeout=DB_READ_TIMEOUT,
+        write_timeout=DB_READ_TIMEOUT
     )
 
 

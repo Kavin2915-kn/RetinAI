@@ -1,3 +1,27 @@
+"""RetinAI FastAPI backend (Model 1 quality + Model 2 DR lesions + Model 3 ICDR severity).
+
+Runtime memory budget
+---------------------
+The Render instance runs with 512 MB of RAM and 0.1 CPU. Torch/BLAS thread
+pools and per-thread scratch buffers are sized from the *visible* CPU count,
+which on a container is usually the host's core count - far more than the
+instance can afford. Every environment variable below must be set before
+numpy/torch are imported anywhere in this process, so this block stays at the
+very top of the file.
+"""
+
+import os
+
+_NUM_THREADS = str(max(1, int(os.environ.get("RETINAI_NUM_THREADS", "1"))))
+for _thread_env in (
+    "OMP_NUM_THREADS",
+    "MKL_NUM_THREADS",
+    "OPENBLAS_NUM_THREADS",
+    "NUMEXPR_NUM_THREADS",
+    "VECLIB_MAXIMUM_THREADS",
+):
+    os.environ.setdefault(_thread_env, _NUM_THREADS)
+
 import sys
 import json
 from pathlib import Path
@@ -5,6 +29,7 @@ from typing import Optional, List, Dict, Any
 from contextlib import asynccontextmanager
 from fastapi import FastAPI, UploadFile, File, Form, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
+from starlette.concurrency import run_in_threadpool
 from pydantic import BaseModel
 from PIL import Image
 from io import BytesIO
@@ -16,6 +41,7 @@ if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
 # Import Model Services (Model 1: Fundus Quality, Model 2: DR Lesion Detection, Model 3: DR Severity)
+ModelUnavailableError = None
 try:
     from backend.model_service import (
         predict_fundus_quality,
@@ -24,8 +50,10 @@ try:
         DRDetectionModel,
         predict_dr_severity,
         DRSeverityModel,
-        get_models_status
+        get_models_status,
+        ModelUnavailableError as _ModelUnavailableError,
     )
+    ModelUnavailableError = _ModelUnavailableError
 except ImportError:
     try:
         from src.backend.model_service import (  # type: ignore
@@ -35,8 +63,10 @@ except ImportError:
             DRDetectionModel,
             predict_dr_severity,
             DRSeverityModel,
-            get_models_status
+            get_models_status,
+            ModelUnavailableError as _ModelUnavailableError,
         )
+        ModelUnavailableError = _ModelUnavailableError
     except Exception as e:
         predict_fundus_quality = None
         FundusQualityModel = None
@@ -104,7 +134,10 @@ app = FastAPI(
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
-    allow_credentials=True,
+    # Credentials must stay disabled while the wildcard origin is used:
+    # browsers reject `Access-Control-Allow-Origin: *` combined with
+    # `Access-Control-Allow-Credentials: true`.
+    allow_credentials=False,
     allow_methods=["*"],
     allow_headers=["*"],
 )
@@ -189,6 +222,38 @@ def models_status():
         "model_2_detection": {"is_loaded": m2_loaded, "filename": "detection.pth"},
         "model_3_severity": {"is_loaded": m3_loaded, "filename": "severity.pth"}
     }
+
+
+@app.get("/api/memory")
+def memory_usage():
+    """
+    Process memory diagnostics (Linux /proc). Used to verify that the worker
+    stays inside the 512 MB budget on the hosting instance.
+    """
+    info: Dict[str, Any] = {"supported": False, "thread_limit": _NUM_THREADS}
+    status_path = Path("/proc/self/status")
+    if status_path.exists():
+        info["supported"] = True
+        try:
+            for line in status_path.read_text().splitlines():
+                if line.startswith(("VmRSS:", "VmHWM:", "VmSize:")):
+                    key, _, rest = line.partition(":")
+                    parts = rest.split()
+                    if parts:
+                        info[key.lower() + "_kb"] = int(parts[0])
+            if "vmrss_kb" in info:
+                info["rss_mb"] = round(info["vmrss_kb"] / 1024, 1)
+            if "vmhwm_kb" in info:
+                info["peak_mb"] = round(info["vmhwm_kb"] / 1024, 1)
+        except Exception as e:
+            info["error"] = str(e)
+    try:
+        import torch
+
+        info["torch_num_threads"] = torch.get_num_threads()
+    except Exception:
+        pass
+    return info
 
 
 @app.get("/api/db-status")
@@ -285,71 +350,6 @@ async def quality_check(
 
     try:
         image = Image.open(BytesIO(image_data))
-        width, height = image.size
-
-        if width < 100 or height < 100:
-            return {
-                "quality": "Bad",
-                "is_fundus": False,
-                "class_name": "NON_FUNDUS",
-                "confidence": 0.0,
-                "width": width,
-                "height": height,
-                "message": "Image resolution is too low. Minimum required is 100x100."
-            }
-
-        # Run AI Model 1 validation (MobileNetV3 PyTorch Model: image processing.pth)
-        if predict_fundus_quality is not None:
-            result = predict_fundus_quality(image)
-            
-            # Optionally persist assessment to MySQL retina_db
-            if get_db_connection and patient_id:
-                try:
-                    conn = get_db_connection()
-                    with conn.cursor() as cur:
-                        cur.execute("""
-                        INSERT INTO `quality_assessments` (
-                            patient_id, eye_side, filename, quality_status,
-                            classification, confidence, message
-                        ) VALUES (%s, %s, %s, %s, %s, %s, %s);
-                        """, (
-                            patient_id,
-                            eye_side,
-                            file.filename,
-                            result["quality"],
-                            result["class_name"],
-                            result["confidence"],
-                            result["message"]
-                        ))
-                    conn.close()
-                except Exception as db_err:
-                    print(f"[quality-check WARNING] Could not log assessment to DB: {db_err}")
-
-            return {
-                "filename": file.filename,
-                "quality": result["quality"],
-                "is_fundus": result["is_fundus"],
-                "class_name": result["class_name"],
-                "confidence": result["confidence"],
-                "probabilities": result["probabilities"],
-                "width": result["width"],
-                "height": result["height"],
-                "message": result["message"],
-                "model_status": result.get("model_status", "Active")
-            }
-
-        # Fallback if model not available
-        return {
-            "filename": file.filename,
-            "quality": "Good",
-            "is_fundus": True,
-            "class_name": "FUNDUS",
-            "confidence": 85.0,
-            "width": width,
-            "height": height,
-            "message": "Image quality check completed (Fallback mode)."
-        }
-
     except Exception as e:
         return {
             "filename": file.filename,
@@ -359,6 +359,67 @@ async def quality_check(
             "confidence": 0.0,
             "message": f"Invalid image file: {str(e)}"
         }
+
+    width, height = image.size
+    if width < 100 or height < 100:
+        return {
+            "quality": "Bad",
+            "is_fundus": False,
+            "class_name": "NON_FUNDUS",
+            "confidence": 0.0,
+            "width": width,
+            "height": height,
+            "message": "Image resolution is too low. Minimum required is 100x100."
+        }
+
+    # Run AI Model 1 validation (MobileNetV3 PyTorch Model: image processing.pth)
+    if predict_fundus_quality is None:
+        raise HTTPException(status_code=503, detail="Fundus quality model is not available on the server.")
+
+    try:
+        # Inference runs in the thread pool so the event loop (and the other
+        # endpoints) stay responsive while the model works.
+        result = await run_in_threadpool(predict_fundus_quality, image)
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Quality assessment error: {str(e)}")
+
+    # Optionally persist assessment to MySQL retina_db
+    if get_db_connection and patient_id:
+        try:
+            conn = get_db_connection()
+            with conn.cursor() as cur:
+                cur.execute("""
+                INSERT INTO `quality_assessments` (
+                    patient_id, eye_side, filename, quality_status,
+                    classification, confidence, message
+                ) VALUES (%s, %s, %s, %s, %s, %s, %s);
+                """, (
+                    patient_id,
+                    eye_side,
+                    file.filename,
+                    result["quality"],
+                    result["class_name"],
+                    result["confidence"],
+                    result["message"]
+                ))
+            conn.close()
+        except Exception as db_err:
+            print(f"[quality-check WARNING] Could not log assessment to DB: {db_err}")
+
+    return {
+        "filename": file.filename,
+        "quality": result["quality"],
+        "is_fundus": result["is_fundus"],
+        "class_name": result["class_name"],
+        "confidence": result["confidence"],
+        "probabilities": result["probabilities"],
+        "width": result["width"],
+        "height": result["height"],
+        "message": result["message"],
+        "model_status": result.get("model_status", "Active")
+    }
 
 
 # ============================================================================
@@ -374,81 +435,69 @@ async def dr_detection(
 
     try:
         image = Image.open(BytesIO(image_data))
-        width, height = image.size
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=f"Invalid image file: {str(e)}")
 
-        if width < 100 or height < 100:
-            raise HTTPException(status_code=400, detail="Image resolution is too low for DR lesion detection.")
+    width, height = image.size
+    if width < 100 or height < 100:
+        raise HTTPException(status_code=400, detail="Image resolution is too low for DR lesion detection.")
 
-        # Run AI Model 2 detection (UNet 4-Channel PyTorch Model: detection.pth)
-        if predict_dr_lesions is not None:
-            result = predict_dr_lesions(image)
-            
-            # Optionally persist screening to MySQL retina_db
-            if save_dr_screening and patient_id:
-                try:
-                    save_dr_screening(
-                        patient_id=patient_id,
-                        eye_side=eye_side,
-                        severity_level=result["severity_level"] if result["severity_level"] is not None else -1,
-                        severity_name=result["severity_name"],
-                        confidence=result["confidence"],
-                        findings_json=json.dumps(result["findings"])
-                    )
-                except Exception as db_err:
-                    print(f"[dr-detection WARNING] Could not log screening to DB: {db_err}")
+    # Run AI Model 2 detection (UNet 4-Channel PyTorch Model: detection.pth)
+    if predict_dr_lesions is None:
+        raise HTTPException(status_code=503, detail="DR detection model is not available on the server.")
 
-            return {
-                "filename": file.filename,
-                "status": "success",
-                "patient_id": patient_id,
-                "eye_side": eye_side,
-                "model_name": result.get("model_name", "UNet-4Ch (detection.pth) + MobileNetV3 (severity.pth)"),
-                "model_status": result.get("model_status", "Active"),
-                "severity_level": result["severity_level"],
-                "severity_name": result["severity_name"],
-                "severity_code": result.get("severity_code", "N/A"),
-                "severity_status": result.get("severity_status", "unavailable"),
-                "is_severity_available": result.get("is_severity_available", False),
-                "severity_confidence": result.get("severity_confidence", result["confidence"]),
-                "severity_probabilities": result.get("severity_probabilities", {}),
-                "severity_message": result.get("severity_message", ""),
-                "is_experimental": result.get("is_experimental", True),
-                "disclaimer": result.get("disclaimer", "Experimental AI model prediction for clinical screening support."),
-                "confidence": result["confidence"],
-                "recommendation": result.get("recommendation", ""),
-                "findings": result["findings"],
-                "detailed_findings": result.get("detailed_findings", []),
-                "attention_regions": result.get("attention_regions", []),
-                "total_lesion_count": result.get("total_lesion_count", 0),
-                "metrics": result.get("metrics", {}),
-                "severity_metrics": result.get("severity_metrics", {}),
-                "message": result["message"]
-            }
-
-        # Fallback if model not available
-        return {
-            "filename": file.filename,
-            "status": "fallback",
-            "patient_id": patient_id,
-            "eye_side": eye_side,
-            "severity_level": None,
-            "severity_name": "Severity Grading Unavailable",
-            "severity_status": "unavailable",
-            "is_severity_available": False,
-            "severity_message": "Fallback mode. Model not available.",
-            "findings": {
-                "microaneurysms": "Not Detected",
-                "hemorrhages": "Not Detected",
-                "hard_exudates": "Not Detected",
-                "soft_exudates": "Not Detected",
-                "exudates": "Not Detected"
-            },
-            "confidence": 92.0,
-            "message": "Fallback DR detection completed."
-        }
-
+    try:
+        # Inference runs in the thread pool so the event loop (and health
+        # probes) stay responsive while the model works.
+        result = await run_in_threadpool(predict_dr_lesions, image)
+    except ModelUnavailableError as e:
+        raise HTTPException(status_code=503, detail=str(e))
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"DR Detection inference error: {str(e)}")
+
+    # Optionally persist screening to MySQL retina_db
+    if save_dr_screening and patient_id:
+        try:
+            save_dr_screening(
+                patient_id=patient_id,
+                eye_side=eye_side,
+                severity_level=result["severity_level"] if result["severity_level"] is not None else -1,
+                severity_name=result["severity_name"],
+                confidence=result["confidence"],
+                findings_json=json.dumps(result["findings"])
+            )
+        except Exception as db_err:
+            print(f"[dr-detection WARNING] Could not log screening to DB: {db_err}")
+
+    return {
+        "filename": file.filename,
+        "status": "success",
+        "patient_id": patient_id,
+        "eye_side": eye_side,
+        "model_name": result.get("model_name", "UNet-4Ch (detection.pth) + MobileNetV3 (severity.pth)"),
+        "model_status": result.get("model_status", "Active"),
+        "severity_level": result["severity_level"],
+        "severity_name": result["severity_name"],
+        "severity_code": result.get("severity_code", "N/A"),
+        "severity_status": result.get("severity_status", "unavailable"),
+        "is_severity_available": result.get("is_severity_available", False),
+        "severity_confidence": result.get("severity_confidence", result["confidence"]),
+        "severity_probabilities": result.get("severity_probabilities", {}),
+        "severity_message": result.get("severity_message", ""),
+        "is_experimental": result.get("is_experimental", True),
+        "disclaimer": result.get("disclaimer", "Experimental AI model prediction for clinical screening support."),
+        "confidence": result["confidence"],
+        "recommendation": result.get("recommendation", ""),
+        "findings": result["findings"],
+        "detailed_findings": result.get("detailed_findings", []),
+        "attention_regions": result.get("attention_regions", []),
+        "total_lesion_count": result.get("total_lesion_count", 0),
+        "metrics": result.get("metrics", {}),
+        "severity_metrics": result.get("severity_metrics", {}),
+        "message": result["message"]
+    }
 
 
 # ============================================================================
@@ -464,37 +513,30 @@ async def dr_severity(
 
     try:
         image = Image.open(BytesIO(image_data))
-        width, height = image.size
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=f"Invalid image file: {str(e)}")
 
-        if width < 100 or height < 100:
-            raise HTTPException(status_code=400, detail="Image resolution is too low for DR severity assessment.")
+    width, height = image.size
+    if width < 100 or height < 100:
+        raise HTTPException(status_code=400, detail="Image resolution is too low for DR severity assessment.")
 
-        if predict_dr_severity is not None:
-            result = predict_dr_severity(image)
-            return {
-                "filename": file.filename,
-                "status": "success",
-                "patient_id": patient_id,
-                "eye_side": eye_side,
-                **result
-            }
+    if predict_dr_severity is None:
+        raise HTTPException(status_code=503, detail="DR severity model is not available on the server.")
 
-        return {
-            "filename": file.filename,
-            "status": "fallback",
-            "patient_id": patient_id,
-            "eye_side": eye_side,
-            "severity_level": None,
-            "severity_name": "Severity Classifier Unavailable",
-            "severity_status": "unavailable",
-            "is_severity_available": False,
-            "confidence": 0.0,
-            "probabilities": {},
-            "message": "Fallback mode. Model not available."
-        }
-
+    try:
+        result = await run_in_threadpool(predict_dr_severity, image)
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"DR Severity inference error: {str(e)}")
+
+    return {
+        "filename": file.filename,
+        "status": "success",
+        "patient_id": patient_id,
+        "eye_side": eye_side,
+        **result
+    }
 
 
 @app.get("/api/dr-screenings")

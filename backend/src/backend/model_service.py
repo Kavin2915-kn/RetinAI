@@ -1,32 +1,88 @@
 import os
+
+# ---------------------------------------------------------------------------
+# CPU thread limits.
+#
+# PyTorch sizes its intra-op thread pool from the number of visible CPUs. In
+# containers the visible CPU count is often the host's core count even though
+# the instance only gets a fraction of a core (Render free: 0.1 CPU) and a
+# fixed 512 MB of RAM. Every extra worker thread carries its own stack and
+# oneDNN scratch buffers, which is enough to push the first forward pass over
+# the memory limit and get the process OOM-killed (HTTP 502).
+#
+# The environment variables must be set before numpy/torch/BLAS are imported,
+# so they are applied at the very top of this module (and again in main.py
+# before any other import). RETINAI_NUM_THREADS can override the default.
+# ---------------------------------------------------------------------------
+_NUM_THREADS = str(max(1, int(os.environ.get("RETINAI_NUM_THREADS", "1"))))
+for _thread_env in (
+    "OMP_NUM_THREADS",
+    "MKL_NUM_THREADS",
+    "OPENBLAS_NUM_THREADS",
+    "NUMEXPR_NUM_THREADS",
+    "VECLIB_MAXIMUM_THREADS",
+):
+    os.environ.setdefault(_thread_env, _NUM_THREADS)
+
+import gc
+import threading
 from pathlib import Path
 from typing import Dict, Any, List, Optional
 from io import BytesIO
 from PIL import Image
 import numpy as np
+
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-import torchvision.models as models
-import torchvision.transforms as transforms
+
+torch.set_num_threads(int(_NUM_THREADS))
+try:
+    torch.set_num_interop_threads(1)
+except RuntimeError:
+    pass  # inter-op threads can only be configured before the first parallel op
+
+try:
+    from .mobilenetv3 import mobilenet_v3_small
+except ImportError:  # pragma: no cover - direct module import fallback
+    from mobilenetv3 import mobilenet_v3_small  # type: ignore
 
 # Global device configuration
 DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+
+# Only one inference at a time: concurrent forward passes multiply peak RSS,
+# which is what kills the worker on memory-constrained hosts. Re-entrant
+# because Model 2 calls Model 3 from inside its own critical section.
+INFERENCE_LOCK = threading.RLock()
+
+
+class ModelUnavailableError(RuntimeError):
+    """Raised when a model checkpoint could not be loaded (never fakes results)."""
+
+
+# ImageNet preprocessing used by Model 1 and Model 3.
+# Numerically equivalent to torchvision's Resize((224,224)) + ToTensor() +
+# Normalize(mean, std) but without importing torchvision (~95 MB RSS).
+IMAGENET_MEAN = (0.485, 0.456, 0.406)
+IMAGENET_STD = (0.229, 0.224, 0.225)
+
+
+def preprocess_imagenet_224(image: Image.Image) -> torch.Tensor:
+    """RGB image -> (3, 224, 224) float32 tensor normalized with ImageNet stats."""
+    if image.mode != "RGB":
+        image = image.convert("RGB")
+    resized = image.resize((224, 224), resample=Image.Resampling.BILINEAR)
+    arr = np.array(resized, dtype=np.float32) / 255.0
+    tensor = torch.from_numpy(arr).permute(2, 0, 1)
+    mean = tensor.new_tensor(IMAGENET_MEAN).view(3, 1, 1)
+    std = tensor.new_tensor(IMAGENET_STD).view(3, 1, 1)
+    return (tensor - mean) / std
 
 # ============================================================================
 # MODEL 1: FUNDUS IMAGE QUALITY ASSESSMENT (MobileNetV3-Small)
 # ============================================================================
 
 QUALITY_CLASS_NAMES = ["FUNDUS", "NON_FUNDUS"]
-
-QUALITY_TRANSFORMS = transforms.Compose([
-    transforms.Resize((224, 224)),
-    transforms.ToTensor(),
-    transforms.Normalize(
-        mean=[0.485, 0.456, 0.406],
-        std=[0.229, 0.224, 0.225]
-    )
-])
 
 
 class FundusQualityModel:
@@ -71,7 +127,8 @@ class FundusQualityModel:
             checkpoint = torch.load(checkpoint_path, map_location=self.device)
             
             # mobilenet_v3_small architecture with 2-class head
-            model = models.mobilenet_v3_small(weights=None)
+            # (pure-PyTorch replica of torchvision's model; see backend/mobilenetv3.py)
+            model = mobilenet_v3_small()
             model.classifier[3] = nn.Linear(1024, 2)
             
             state_dict = checkpoint["model_state_dict"] if "model_state_dict" in checkpoint else checkpoint
@@ -122,12 +179,13 @@ class FundusQualityModel:
                 "model_status": f"Fallback mode: {self.load_error}"
             }
 
-        tensor = QUALITY_TRANSFORMS(image).unsqueeze(0).to(self.device)
-
-        with torch.no_grad():
-            outputs = self.model(tensor)
-            probs = torch.softmax(outputs, dim=1)[0]
-            pred_idx = torch.argmax(probs).item()
+        with INFERENCE_LOCK:
+            gc.collect()
+            tensor = preprocess_imagenet_224(image).unsqueeze(0).to(self.device)
+            with torch.inference_mode():
+                outputs = self.model(tensor)
+                probs = torch.softmax(outputs, dim=1)[0]
+                pred_idx = torch.argmax(probs).item()
 
         class_name = QUALITY_CLASS_NAMES[pred_idx]
         confidence = float(probs[pred_idx].item() * 100)
@@ -347,42 +405,27 @@ class DRDetectionModel:
 
         orig_w, orig_h = image.size
 
-        # Fallback if model not loaded
+        # Never fabricate a "Not Detected" result: surface a real error so the
+        # endpoint can answer 503 instead of returning fake clinical values.
         if not self.is_loaded or self.model is None:
-            return {
-                "status": "fallback",
-                "severity_level": None,
-                "severity_name": "Severity Grading Unavailable",
-                "severity_status": "unavailable",
-                "is_severity_available": False,
-                "severity_message": f"Detection fallback mode: {self.load_error}",
-                "confidence": 88.0,
-                "recommendation": "Severity grading is unavailable in fallback mode.",
-                "findings": {
-                    "microaneurysms": "Not Detected",
-                    "hemorrhages": "Not Detected",
-                    "hard_exudates": "Not Detected",
-                    "soft_exudates": "Not Detected",
-                    "exudates": "Not Detected"
-                },
-                "detailed_findings": [
-                    {"id": "microaneurysms", "name": "Microaneurysms", "code": "MA", "detected": False, "active_pixels": 0, "max_probability": 0.0, "threshold": 0.35, "confidence": 90.0, "description": "No microaneurysms detected.", "countEstimated": 0, "attention_regions": []},
-                    {"id": "hemorrhages", "name": "Hemorrhages", "code": "HE", "detected": False, "active_pixels": 0, "max_probability": 0.0, "threshold": 0.40, "confidence": 92.0, "description": "No hemorrhages detected.", "countEstimated": 0, "attention_regions": []},
-                    {"id": "hard_exudates", "name": "Hard Exudates", "code": "EX", "detected": False, "active_pixels": 0, "max_probability": 0.0, "threshold": 0.25, "confidence": 91.0, "description": "No hard exudates detected.", "countEstimated": 0, "attention_regions": []},
-                    {"id": "soft_exudates", "name": "Soft Exudates", "code": "SE", "detected": False, "active_pixels": 0, "max_probability": 0.0, "threshold": 0.20, "confidence": 91.0, "description": "No soft exudates detected.", "countEstimated": 0, "attention_regions": []},
-                ],
-                "attention_regions": [],
-                "message": f"Detection fallback mode: {self.load_error}",
-                "model_status": "Fallback mode"
-            }
+            raise ModelUnavailableError(
+                f"DR detection model is unavailable: {self.load_error}"
+            )
 
-        tensor = preprocess_for_v2_detection(image).unsqueeze(0).to(self.device)
-
-        with torch.no_grad():
-            logits = self.model(tensor)
-            probs = torch.sigmoid(logits)[0]  # shape: (4, 512, 512)
-
+        with INFERENCE_LOCK:
+            gc.collect()
+            tensor = preprocess_for_v2_detection(image).unsqueeze(0).to(self.device)
+            with torch.inference_mode():
+                logits = self.model(tensor)
+                probs = torch.sigmoid(logits)[0]  # shape: (4, 512, 512)
+            # Retinal field-of-view mask, derived while the input tensor exists.
+            tensor_cpu = tensor.squeeze(0).cpu()  # (3, 512, 512)
+            lum_map = 0.299 * tensor_cpu[0] + 0.587 * tensor_cpu[1] + 0.114 * tensor_cpu[2]
+            retina_fg = lum_map > 0.05
+            del logits, tensor, tensor_cpu, lum_map
         probs_cpu = probs.cpu()
+        del probs
+        gc.collect()
         
         findings_dict: Dict[str, str] = {}
         detailed_findings: List[Dict[str, Any]] = []
@@ -391,11 +434,6 @@ class DRDetectionModel:
         lesion_confidences: Dict[str, float] = {}
         total_lesion_count = 0
 
-        # Compute Retinal Field-of-View mask on the 512x512 tensor to strictly exclude black border
-        # and non-retinal background outside the fundus circle
-        tensor_cpu = tensor.squeeze(0).cpu()  # (3, 512, 512)
-        lum_map = 0.299 * tensor_cpu[0] + 0.587 * tensor_cpu[1] + 0.114 * tensor_cpu[2]
-        retina_fg = lum_map > 0.05
         center_y, center_x = 256.0, 256.0
         max_retina_radius = 230.0  # stay strictly within circular aperture
 
@@ -587,15 +625,6 @@ SEVERITY_CLASS_INFO = [
     }
 ]
 
-SEVERITY_TRANSFORMS = transforms.Compose([
-    transforms.Resize((224, 224)),
-    transforms.ToTensor(),
-    transforms.Normalize(
-        mean=[0.485, 0.456, 0.406],
-        std=[0.229, 0.224, 0.225]
-    )
-])
-
 
 class DRSeverityModel:
     _instance = None
@@ -639,7 +668,7 @@ class DRSeverityModel:
             print(f"[DRSeverityModel] Loading Model 3 (severity.pth) from {checkpoint_path} on {self.device}...")
             checkpoint = torch.load(checkpoint_path, map_location=self.device)
 
-            model = models.mobilenet_v3_small(weights=None)
+            model = mobilenet_v3_small()
             model.classifier[3] = nn.Linear(1024, 5)
 
             state_dict = checkpoint["model_state_dict"] if "model_state_dict" in checkpoint else checkpoint
@@ -695,12 +724,18 @@ class DRSeverityModel:
                 "model_status": f"Offline: {self.load_error}"
             }
 
-        tensor = SEVERITY_TRANSFORMS(image).unsqueeze(0).to(self.device)
-
-        with torch.no_grad():
-            outputs = self.model(tensor)
-            probs = torch.softmax(outputs, dim=1)[0]
-            pred_level = int(torch.argmax(probs).item())
+        with INFERENCE_LOCK:
+            gc.collect()
+            tensor = preprocess_imagenet_224(image).unsqueeze(0).to(self.device)
+            with torch.inference_mode():
+                outputs = self.model(tensor)
+                probs = torch.softmax(outputs, dim=1)[0]
+                pred_level = int(torch.argmax(probs).item())
+            del outputs
+        probs_cpu = probs.cpu()
+        del probs, tensor
+        gc.collect()
+        probs = probs_cpu
 
         conf = float(probs[pred_level].item() * 100)
         info = SEVERITY_CLASS_INFO[pred_level]
