@@ -25,6 +25,8 @@ for _thread_env in (
 import sys
 import json
 import time
+import asyncio
+import weakref
 import logging
 from pathlib import Path
 from typing import Optional, List, Dict, Any
@@ -58,6 +60,43 @@ def _get_rss_mb() -> Optional[float]:
         except Exception:
             pass
     return None
+
+
+def _get_mem_stats() -> Dict[str, Optional[float]]:
+    """Best-effort current and peak RSS in MB (Linux /proc/self/status)."""
+    stats: Dict[str, Optional[float]] = {"rss_mb": None, "peak_mb": None}
+    status_path = Path("/proc/self/status")
+    if status_path.exists():
+        try:
+            for line in status_path.read_text().splitlines():
+                if line.startswith("VmRSS:"):
+                    parts = line.split()
+                    if len(parts) >= 2:
+                        stats["rss_mb"] = round(int(parts[1]) / 1024.0, 1)
+                elif line.startswith("VmHWM:"):
+                    parts = line.split()
+                    if len(parts) >= 2:
+                        stats["peak_mb"] = round(int(parts[1]) / 1024.0, 1)
+        except Exception:
+            pass
+    return stats
+
+
+# Single-flight request serialization per event loop so concurrent left/right
+# eye uploads wait in line BEFORE decoding full RGB bitmaps into RAM.
+# WeakKeyDictionary keyed by the loop object itself avoids stale lock reuse
+# when CPython reuses id(loop) across sequential event loops and automatically
+# evicts closed loops.
+_dr_inference_locks: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock]" = weakref.WeakKeyDictionary()
+
+
+def _get_dr_request_lock() -> asyncio.Lock:
+    loop = asyncio.get_running_loop()
+    lock = _dr_inference_locks.get(loop)
+    if lock is None:
+        lock = asyncio.Lock()
+        _dr_inference_locks[loop] = lock
+    return lock
 
 # Ensure src directory is in Python path for module imports
 CURRENT_DIR = Path(__file__).resolve().parent
@@ -491,42 +530,52 @@ async def dr_detection(
     if predict_dr_lesions is None:
         raise HTTPException(status_code=503, detail="DR detection model is not available on the server.")
 
-    t0 = time.perf_counter()
+    t_queue = time.perf_counter()
     upload_bytes = len(image_data)
-    logger.info(
-        "dr-detection start file=%s eye=%s bytes=%d size=%dx%d rss_mb=%s",
-        file.filename, eye_side, upload_bytes, width, height, _get_rss_mb(),
-    )
-    try:
-        # Release raw upload bytes once PIL has decoded the image into memory
-        # so compressed bytes + decoded bitmap don't coexist during UNet 512x512.
-        image = image.convert("RGB")
-        del image_data
-        # Inference runs in the thread pool so the event loop (and health
-        # probes) stay responsive while the model works.
-        result = await run_in_threadpool(predict_dr_lesions, image)
+    mem_start = _get_mem_stats()
+    # Queue concurrent left/right requests BEFORE decoding full RGB bitmaps so
+    # two huge decoded images never coexist in RAM simultaneously.
+    async with _get_dr_request_lock():
+        wait_ms = (time.perf_counter() - t_queue) * 1000
+        t0 = time.perf_counter()
         logger.info(
-            "dr-detection ok file=%s eye=%s severity=%s (%s) elapsed_ms=%.1f rss_mb=%s",
-            file.filename, eye_side, result.get("severity_level"),
-            result.get("severity_name"), (time.perf_counter() - t0) * 1000, _get_rss_mb(),
+            "dr-detection start file=%s eye=%s bytes=%d size=%dx%d queue_wait_ms=%.1f rss_mb=%s peak_mb=%s",
+            file.filename, eye_side, upload_bytes, width, height, wait_ms,
+            mem_start["rss_mb"], mem_start["peak_mb"],
         )
-    except ModelUnavailableError as e:
-        logger.error("dr-detection model unavailable file=%s eye=%s: %s", file.filename, eye_side, e)
-        raise HTTPException(status_code=503, detail=str(e))
-    except HTTPException:
-        raise
-    except Exception as e:
-        logger.exception(
-            "dr-detection failed file=%s eye=%s bytes=%d size=%dx%d elapsed_ms=%.1f rss_mb=%s",
-            file.filename, eye_side, upload_bytes, width, height,
-            (time.perf_counter() - t0) * 1000, _get_rss_mb(),
-        )
-        raise HTTPException(status_code=500, detail=f"DR Detection inference error: {str(e)}")
-    finally:
         try:
-            image.close()
-        except Exception:
-            pass
+            # Release raw upload bytes once PIL has decoded the image into memory
+            # so compressed bytes + decoded bitmap don't coexist during UNet 512x512.
+            image = image.convert("RGB")
+            del image_data
+            # Inference runs in the thread pool so the event loop (and health
+            # probes) stay responsive while the model works.
+            result = await run_in_threadpool(predict_dr_lesions, image)
+            mem_end = _get_mem_stats()
+            logger.info(
+                "dr-detection ok file=%s eye=%s severity=%s (%s) elapsed_ms=%.1f queue_wait_ms=%.1f rss_mb=%s peak_mb=%s",
+                file.filename, eye_side, result.get("severity_level"),
+                result.get("severity_name"), (time.perf_counter() - t0) * 1000, wait_ms,
+                mem_end["rss_mb"], mem_end["peak_mb"],
+            )
+        except ModelUnavailableError as e:
+            logger.error("dr-detection model unavailable file=%s eye=%s: %s", file.filename, eye_side, e)
+            raise HTTPException(status_code=503, detail=str(e))
+        except HTTPException:
+            raise
+        except Exception as e:
+            mem_err = _get_mem_stats()
+            logger.exception(
+                "dr-detection failed file=%s eye=%s bytes=%d size=%dx%d elapsed_ms=%.1f rss_mb=%s peak_mb=%s",
+                file.filename, eye_side, upload_bytes, width, height,
+                (time.perf_counter() - t0) * 1000, mem_err["rss_mb"], mem_err["peak_mb"],
+            )
+            raise HTTPException(status_code=500, detail=f"DR Detection inference error: {str(e)}")
+        finally:
+            try:
+                image.close()
+            except Exception:
+                pass
 
     # Optionally persist screening to MySQL retina_db (off event loop, non-blocking)
     if save_dr_screening and patient_id:
