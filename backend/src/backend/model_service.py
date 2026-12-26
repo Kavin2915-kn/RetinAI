@@ -55,6 +55,28 @@ DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 # because Model 2 calls Model 3 from inside its own critical section.
 INFERENCE_LOCK = threading.RLock()
 
+# On memory-constrained hosts (Render 512 MB), keep only the currently active
+# model in RAM by evicting inactive models before loading another.
+# Override explicitly with RETINAI_UNLOAD_INACTIVE=1/0.
+_unload_env = os.environ.get("RETINAI_UNLOAD_INACTIVE")
+if _unload_env is not None:
+    UNLOAD_INACTIVE = _unload_env.strip().lower() in ("1", "true", "yes", "on")
+else:
+    UNLOAD_INACTIVE = bool(os.environ.get("RENDER"))
+
+
+def _unload_other_models(keep_cls: type) -> None:
+    """Evicts inactive model singletons when UNLOAD_INACTIVE is enabled."""
+    if not UNLOAD_INACTIVE:
+        return
+    evicted = False
+    for cls in (FundusQualityModel, DRDetectionModel, DRSeverityModel):
+        if cls is not keep_cls and cls._instance is not None:
+            cls.unload()
+            evicted = True
+    if evicted:
+        gc.collect()
+
 
 class ModelUnavailableError(RuntimeError):
     """Raised when a model checkpoint could not be loaded (never fakes results)."""
@@ -148,9 +170,32 @@ class FundusQualityModel:
 
     @classmethod
     def get_instance(cls):
-        if cls._instance is None:
-            cls._instance = FundusQualityModel()
-        return cls._instance
+        with INFERENCE_LOCK:
+            if cls._instance is None:
+                _unload_other_models(cls)
+                cls._instance = FundusQualityModel()
+            return cls._instance
+
+    @classmethod
+    def unload(cls) -> None:
+        with INFERENCE_LOCK:
+            if cls._instance is not None:
+                cls._instance.model = None
+                cls._instance.is_loaded = False
+                cls._instance = None
+                print("[FundusQualityModel] Model 1 unloaded to free RAM.")
+
+    @classmethod
+    def checkpoint_exists(cls) -> bool:
+        current_dir = Path(__file__).resolve().parent
+        return any(
+            p.exists()
+            for p in (
+                current_dir.parent.parent.parent / "models" / "image processing.pth",
+                current_dir.parent.parent / "models" / "image processing.pth",
+                Path("models/image processing.pth").resolve(),
+            )
+        )
 
     def predict(self, image_input: Image.Image | bytes) -> Dict[str, Any]:
         """
@@ -183,12 +228,15 @@ class FundusQualityModel:
             }
 
         with INFERENCE_LOCK:
-            gc.collect()
             tensor = preprocess_imagenet_224(image).unsqueeze(0).to(self.device)
             with torch.inference_mode():
                 outputs = self.model(tensor)
                 probs = torch.softmax(outputs, dim=1)[0]
                 pred_idx = torch.argmax(probs).item()
+            del outputs
+            probs_cpu = probs.cpu()
+            del probs, tensor
+        probs = probs_cpu
 
         class_name = QUALITY_CLASS_NAMES[pred_idx]
         confidence = float(probs[pred_idx].item() * 100)
@@ -424,9 +472,32 @@ class DRDetectionModel:
 
     @classmethod
     def get_instance(cls):
-        if cls._instance is None:
-            cls._instance = DRDetectionModel()
-        return cls._instance
+        with INFERENCE_LOCK:
+            if cls._instance is None:
+                _unload_other_models(cls)
+                cls._instance = DRDetectionModel()
+            return cls._instance
+
+    @classmethod
+    def unload(cls) -> None:
+        with INFERENCE_LOCK:
+            if cls._instance is not None:
+                cls._instance.model = None
+                cls._instance.is_loaded = False
+                cls._instance = None
+                print("[DRDetectionModel] Model 2 unloaded to free RAM.")
+
+    @classmethod
+    def checkpoint_exists(cls) -> bool:
+        current_dir = Path(__file__).resolve().parent
+        return any(
+            p.exists()
+            for p in (
+                current_dir.parent.parent.parent / "models" / "detection.pth",
+                current_dir.parent.parent / "models" / "detection.pth",
+                Path("models/detection.pth").resolve(),
+            )
+        )
 
     def predict(self, image_input: Image.Image | bytes) -> Dict[str, Any]:
         """
@@ -567,9 +638,18 @@ class DRDetectionModel:
                     "attention_regions": ch_attention_regions
                 })
 
+        # Capture metrics before potentially unloading Model 2 for Model 3
+        det_metrics = self.checkpoint_info.get("metrics", {})
+
         # Release large 512x512 segmentation tensors before running Model 3
         del probs_cpu, retina_fg
         gc.collect()
+
+        # On Render (UNLOAD_INACTIVE), evict Model 2 before loading Model 3 so
+        # both networks never occupy RAM simultaneously.
+        if UNLOAD_INACTIVE:
+            DRDetectionModel.unload()
+            gc.collect()
 
         # Model 3: Dedicated ICDR Severity Classifier (MobileNetV3-Small: severity.pth)
         sev_result = DRSeverityModel.get_instance().predict(image)
@@ -615,7 +695,7 @@ class DRDetectionModel:
             "all_lesion_findings": detailed_findings,
             "attention_regions": attention_regions,
             "total_lesion_count": total_lesion_count,
-            "metrics": self.checkpoint_info.get("metrics", {}),
+            "metrics": det_metrics,
             "severity_metrics": sev_result.get("metrics", {}),
             "width": orig_w,
             "height": orig_h,
@@ -741,9 +821,32 @@ class DRSeverityModel:
 
     @classmethod
     def get_instance(cls):
-        if cls._instance is None:
-            cls._instance = DRSeverityModel()
-        return cls._instance
+        with INFERENCE_LOCK:
+            if cls._instance is None:
+                _unload_other_models(cls)
+                cls._instance = DRSeverityModel()
+            return cls._instance
+
+    @classmethod
+    def unload(cls) -> None:
+        with INFERENCE_LOCK:
+            if cls._instance is not None:
+                cls._instance.model = None
+                cls._instance.is_loaded = False
+                cls._instance = None
+                print("[DRSeverityModel] Model 3 unloaded to free RAM.")
+
+    @classmethod
+    def checkpoint_exists(cls) -> bool:
+        current_dir = Path(__file__).resolve().parent
+        return any(
+            p.exists()
+            for p in (
+                current_dir.parent.parent.parent / "models" / "severity.pth",
+                current_dir.parent.parent / "models" / "severity.pth",
+                Path("models/severity.pth").resolve(),
+            )
+        )
 
     def predict(self, image_input: Image.Image | bytes) -> Dict[str, Any]:
         """
@@ -835,36 +938,41 @@ def predict_dr_severity(image_input: Image.Image | bytes) -> Dict[str, Any]:
 
 
 def get_models_status() -> Dict[str, Any]:
-    """Returns runtime health status for Model 1, Model 2, and Model 3"""
-    m1 = FundusQualityModel.get_instance()
-    m2 = DRDetectionModel.get_instance()
-    m3 = DRSeverityModel.get_instance()
+    """Returns runtime health status for Model 1, Model 2, and Model 3 WITHOUT loading them."""
+    m1 = FundusQualityModel._instance
+    m2 = DRDetectionModel._instance
+    m3 = DRSeverityModel._instance
     return {
+        "lazy_loading": True,
+        "unload_inactive": UNLOAD_INACTIVE,
         "model_1_quality": {
             "name": "Fundus Quality Classifier (MobileNetV3)",
             "filename": "image processing.pth",
-            "is_loaded": m1.is_loaded,
-            "error": m1.load_error,
-            "device": str(m1.device)
+            "is_loaded": bool(m1 and m1.is_loaded),
+            "checkpoint_exists": FundusQualityModel.checkpoint_exists(),
+            "error": m1.load_error if m1 else None,
+            "device": str(m1.device) if m1 else str(DEVICE),
         },
         "model_2_detection": {
             "name": "DR Lesion Detector & Segmenter (UNet-4Ch)",
             "filename": "detection.pth",
-            "is_loaded": m2.is_loaded,
-            "error": m2.load_error,
-            "device": str(m2.device),
-            "epoch": m2.checkpoint_info.get("epoch"),
-            "best_mean_dice": m2.checkpoint_info.get("best_mean_dice"),
-            "metrics": m2.checkpoint_info.get("metrics")
+            "is_loaded": bool(m2 and m2.is_loaded),
+            "checkpoint_exists": DRDetectionModel.checkpoint_exists(),
+            "error": m2.load_error if m2 else None,
+            "device": str(m2.device) if m2 else str(DEVICE),
+            "epoch": m2.checkpoint_info.get("epoch") if m2 else None,
+            "best_mean_dice": m2.checkpoint_info.get("best_mean_dice") if m2 else None,
+            "metrics": m2.checkpoint_info.get("metrics") if m2 else None,
         },
         "model_3_severity": {
             "name": "DR ICDR Severity Classifier (MobileNetV3)",
             "filename": "severity.pth",
-            "is_loaded": m3.is_loaded,
-            "error": m3.load_error,
-            "device": str(m3.device),
-            "val_qwk": m3.checkpoint_info.get("val_qwk"),
-            "test_qwk": m3.checkpoint_info.get("test_qwk"),
-            "test_accuracy": m3.checkpoint_info.get("test_accuracy")
-        }
+            "is_loaded": bool(m3 and m3.is_loaded),
+            "checkpoint_exists": DRSeverityModel.checkpoint_exists(),
+            "error": m3.load_error if m3 else None,
+            "device": str(m3.device) if m3 else str(DEVICE),
+            "val_qwk": m3.checkpoint_info.get("val_qwk") if m3 else None,
+            "test_qwk": m3.checkpoint_info.get("test_qwk") if m3 else None,
+            "test_accuracy": m3.checkpoint_info.get("test_accuracy") if m3 else None,
+        },
     }

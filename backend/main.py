@@ -170,21 +170,17 @@ except ImportError:
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    # Initialize Database Schema at Startup
+    # Initialize Database Schema at Startup (optional; auto-disabled on Render without DB_HOST)
     if init_db:
         try:
             db_init_result = init_db()
             logger.info("Database initialization: %s", db_init_result)
         except Exception as err:
             logger.warning("Database initialization skipped: %s", err)
-            
-    # Preload models
-    if FundusQualityModel:
-        FundusQualityModel.get_instance()
-    if DRDetectionModel:
-        DRDetectionModel.get_instance()
-    if DRSeverityModel:
-        DRSeverityModel.get_instance()
+
+    # Lazy loading: do NOT preload all 3 PyTorch models at startup. Each model
+    # loads only when its endpoint is invoked, keeping startup RSS minimal.
+    logger.info("RetinAI started with lazy model loading (rss_mb=%s peak_mb=%s)", _get_mem_stats()["rss_mb"], _get_mem_stats()["peak_mb"])
     yield
 
 
@@ -222,28 +218,32 @@ class PatientCreate(BaseModel):
 
 @app.get("/")
 def home():
-    m1_loaded = FundusQualityModel.get_instance().is_loaded if FundusQualityModel else False
-    m2_loaded = DRDetectionModel.get_instance().is_loaded if DRDetectionModel else False
-    m3_loaded = DRSeverityModel.get_instance().is_loaded if DRSeverityModel else False
+    m1_inst = FundusQualityModel._instance if FundusQualityModel else None
+    m2_inst = DRDetectionModel._instance if DRDetectionModel else None
+    m3_inst = DRSeverityModel._instance if DRSeverityModel else None
     db_status = check_db_connection() if check_db_connection else {"connected": False}
     
     return {
         "message": "RetinAI Multi-Model Screening Backend is Running!",
+        "lazy_loading": True,
         "models": {
             "model_1_quality": {
                 "name": "Fundus Quality Classifier (MobileNetV3)",
                 "checkpoint": "image processing.pth",
-                "loaded": m1_loaded
+                "loaded": bool(m1_inst and m1_inst.is_loaded),
+                "available": bool(FundusQualityModel and FundusQualityModel.checkpoint_exists())
             },
             "model_2_detection": {
                 "name": "DR Lesion Detector & Segmenter (UNet-4Ch)",
                 "checkpoint": "detection.pth",
-                "loaded": m2_loaded
+                "loaded": bool(m2_inst and m2_inst.is_loaded),
+                "available": bool(DRDetectionModel and DRDetectionModel.checkpoint_exists())
             },
             "model_3_severity": {
                 "name": "DR ICDR Severity Classifier (MobileNetV3)",
                 "checkpoint": "severity.pth",
-                "loaded": m3_loaded
+                "loaded": bool(m3_inst and m3_inst.is_loaded),
+                "available": bool(DRSeverityModel and DRSeverityModel.checkpoint_exists())
             }
         },
         "database": {
@@ -256,16 +256,21 @@ def home():
 
 @app.get("/health")
 def health_check():
-    m1_loaded = FundusQualityModel.get_instance().is_loaded if FundusQualityModel else False
-    m2_loaded = DRDetectionModel.get_instance().is_loaded if DRDetectionModel else False
-    m3_loaded = DRSeverityModel.get_instance().is_loaded if DRSeverityModel else False
+    # Do NOT trigger lazy model loading during health probes.
+    m1_inst = FundusQualityModel._instance if FundusQualityModel else None
+    m2_inst = DRDetectionModel._instance if DRDetectionModel else None
+    m3_inst = DRSeverityModel._instance if DRSeverityModel else None
+    m1_ready = bool((m1_inst and m1_inst.is_loaded) or (FundusQualityModel and FundusQualityModel.checkpoint_exists()))
+    m2_ready = bool((m2_inst and m2_inst.is_loaded) or (DRDetectionModel and DRDetectionModel.checkpoint_exists()))
+    m3_ready = bool((m3_inst and m3_inst.is_loaded) or (DRSeverityModel and DRSeverityModel.checkpoint_exists()))
     db_status = check_db_connection() if check_db_connection else {"connected": False}
     
     return {
-        "status": "healthy" if (m1_loaded and m2_loaded and m3_loaded) else "degraded",
-        "model_1_loaded": m1_loaded,
-        "model_2_loaded": m2_loaded,
-        "model_3_loaded": m3_loaded,
+        "status": "healthy" if (m1_ready and m2_ready and m3_ready) else "degraded",
+        "lazy_loading": True,
+        "model_1_loaded": bool(m1_inst and m1_inst.is_loaded),
+        "model_2_loaded": bool(m2_inst and m2_inst.is_loaded),
+        "model_3_loaded": bool(m3_inst and m3_inst.is_loaded),
         "database_connected": db_status.get("connected", False)
     }
 
@@ -274,17 +279,19 @@ def health_check():
 def models_status():
     """
     Returns live status, architecture, and training metrics for Model 1, Model 2, and Model 3.
+    Does not force lazy models to load into RAM.
     """
     if get_models_status:
         return get_models_status()
     
-    m1_loaded = FundusQualityModel.get_instance().is_loaded if FundusQualityModel else False
-    m2_loaded = DRDetectionModel.get_instance().is_loaded if DRDetectionModel else False
-    m3_loaded = DRSeverityModel.get_instance().is_loaded if DRSeverityModel else False
+    m1_inst = FundusQualityModel._instance if FundusQualityModel else None
+    m2_inst = DRDetectionModel._instance if DRDetectionModel else None
+    m3_inst = DRSeverityModel._instance if DRSeverityModel else None
     return {
-        "model_1_quality": {"is_loaded": m1_loaded, "filename": "image processing.pth"},
-        "model_2_detection": {"is_loaded": m2_loaded, "filename": "detection.pth"},
-        "model_3_severity": {"is_loaded": m3_loaded, "filename": "severity.pth"}
+        "lazy_loading": True,
+        "model_1_quality": {"is_loaded": bool(m1_inst and m1_inst.is_loaded), "filename": "image processing.pth"},
+        "model_2_detection": {"is_loaded": bool(m2_inst and m2_inst.is_loaded), "filename": "detection.pth"},
+        "model_3_severity": {"is_loaded": bool(m3_inst and m3_inst.is_loaded), "filename": "severity.pth"}
     }
 
 
@@ -440,29 +447,44 @@ async def quality_check(
     if predict_fundus_quality is None:
         raise HTTPException(status_code=503, detail="Fundus quality model is not available on the server.")
 
-    t0 = time.perf_counter()
-    try:
-        # Release raw upload bytes once PIL has decoded the image into memory.
-        image = image.convert("RGB")
-        del image_data
-        # Inference runs in the thread pool so the event loop (and the other
-        # endpoints) stay responsive while the model works.
-        result = await run_in_threadpool(predict_fundus_quality, image)
+    t_queue = time.perf_counter()
+    mem_before = _get_mem_stats()
+    async with _get_dr_request_lock():
+        wait_ms = (time.perf_counter() - t_queue) * 1000
+        t0 = time.perf_counter()
         logger.info(
-            "quality-check ok file=%s eye=%s size=%dx%d quality=%s conf=%s elapsed_ms=%.1f rss_mb=%s",
-            file.filename, eye_side, width, height, result.get("quality"),
-            result.get("confidence"), (time.perf_counter() - t0) * 1000, _get_rss_mb(),
+            "quality-check start file=%s eye=%s size=%dx%d queue_wait_ms=%.1f rss_mb=%s peak_mb=%s",
+            file.filename, eye_side, width, height, wait_ms,
+            mem_before["rss_mb"], mem_before["peak_mb"],
         )
-    except HTTPException:
-        raise
-    except Exception as e:
-        logger.exception("quality-check failed file=%s eye=%s size=%dx%d", file.filename, eye_side, width, height)
-        raise HTTPException(status_code=500, detail=f"Quality assessment error: {str(e)}")
-    finally:
         try:
-            image.close()
-        except Exception:
-            pass
+            # Release raw upload bytes once PIL has decoded the image into memory.
+            image = image.convert("RGB")
+            del image_data
+            # Inference runs in the thread pool so the event loop (and the other
+            # endpoints) stay responsive while the model works.
+            result = await run_in_threadpool(predict_fundus_quality, image)
+            mem_after = _get_mem_stats()
+            logger.info(
+                "quality-check ok file=%s eye=%s size=%dx%d quality=%s conf=%s elapsed_ms=%.1f queue_wait_ms=%.1f rss_mb=%s peak_mb=%s",
+                file.filename, eye_side, width, height, result.get("quality"),
+                result.get("confidence"), (time.perf_counter() - t0) * 1000, wait_ms,
+                mem_after["rss_mb"], mem_after["peak_mb"],
+            )
+        except HTTPException:
+            raise
+        except Exception as e:
+            mem_err = _get_mem_stats()
+            logger.exception(
+                "quality-check failed file=%s eye=%s size=%dx%d rss_mb=%s peak_mb=%s",
+                file.filename, eye_side, width, height, mem_err["rss_mb"], mem_err["peak_mb"],
+            )
+            raise HTTPException(status_code=500, detail=f"Quality assessment error: {str(e)}")
+        finally:
+            try:
+                image.close()
+            except Exception:
+                pass
 
     # Optionally persist assessment to MySQL retina_db (off event loop, non-blocking)
     if get_db_connection and patient_id:
@@ -644,26 +666,41 @@ async def dr_severity(
     if predict_dr_severity is None:
         raise HTTPException(status_code=503, detail="DR severity model is not available on the server.")
 
-    t0 = time.perf_counter()
-    try:
-        image = image.convert("RGB")
-        del image_data
-        result = await run_in_threadpool(predict_dr_severity, image)
+    t_queue = time.perf_counter()
+    mem_before = _get_mem_stats()
+    async with _get_dr_request_lock():
+        wait_ms = (time.perf_counter() - t_queue) * 1000
+        t0 = time.perf_counter()
         logger.info(
-            "dr-severity ok file=%s eye=%s severity=%s elapsed_ms=%.1f rss_mb=%s",
-            file.filename, eye_side, result.get("severity_level"),
-            (time.perf_counter() - t0) * 1000, _get_rss_mb(),
+            "dr-severity start file=%s eye=%s size=%dx%d queue_wait_ms=%.1f rss_mb=%s peak_mb=%s",
+            file.filename, eye_side, width, height, wait_ms,
+            mem_before["rss_mb"], mem_before["peak_mb"],
         )
-    except HTTPException:
-        raise
-    except Exception as e:
-        logger.exception("dr-severity failed file=%s eye=%s size=%dx%d", file.filename, eye_side, width, height)
-        raise HTTPException(status_code=500, detail=f"DR Severity inference error: {str(e)}")
-    finally:
         try:
-            image.close()
-        except Exception:
-            pass
+            image = image.convert("RGB")
+            del image_data
+            result = await run_in_threadpool(predict_dr_severity, image)
+            mem_after = _get_mem_stats()
+            logger.info(
+                "dr-severity ok file=%s eye=%s severity=%s elapsed_ms=%.1f queue_wait_ms=%.1f rss_mb=%s peak_mb=%s",
+                file.filename, eye_side, result.get("severity_level"),
+                (time.perf_counter() - t0) * 1000, wait_ms,
+                mem_after["rss_mb"], mem_after["peak_mb"],
+            )
+        except HTTPException:
+            raise
+        except Exception as e:
+            mem_err = _get_mem_stats()
+            logger.exception(
+                "dr-severity failed file=%s eye=%s size=%dx%d rss_mb=%s peak_mb=%s",
+                file.filename, eye_side, width, height, mem_err["rss_mb"], mem_err["peak_mb"],
+            )
+            raise HTTPException(status_code=500, detail=f"DR Severity inference error: {str(e)}")
+        finally:
+            try:
+                image.close()
+            except Exception:
+                pass
 
     return {
         "filename": file.filename,
